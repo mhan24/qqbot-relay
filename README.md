@@ -34,6 +34,16 @@ curl -s -X POST "https://push.9527.tr/bot<你的token>/sendMessage" \
 
 失败响应返回 `{"ok": false, "error_code": <HTTP状态码>, "description": "..."}`。
 
+## 获取 chat_id（Webhook）
+
+`chat_id` 是 QQ 为“用户/群 ↔ 本机器人”分配的 OpenID，不是 QQ 号。服务内置了 QQ 官方 Webhook 回调接收端：
+
+1. 在 [QQ 开放平台 → 开发 → 回调配置](https://q.qq.com/qqbot/#/developer/webhook-setting) 填写回调地址 `https://push.9527.tr/qqbot/webhook`，勾选 **C2C_MESSAGE_CREATE**（单聊消息）和 **GROUP_AT_MESSAGE_CREATE**（群聊 @ 消息）事件，保存时平台会发起 `op=13` 地址验证，服务自动完成签名应答。
+2. 在 QQ 里私聊机器人随便发一句话，机器人会被动回复 `你的 chat_id：<user_openid>`；在群里 @ 机器人则回复 `本群 chat_id：group:<group_openid>`。
+3. 同时会在日志写入 `{"event": "webhook_event", "chat_id": ...}`（不记录消息正文），可用 `journalctl -u qqbot` 查看。
+
+实现细节：所有回调（含 `op=13`）均按官方算法校验 `X-Signature-Ed25519` / `X-Signature-Timestamp`（Ed25519，种子为 AppSecret 重复填充至 32 字节），签名无效返回 401；Dispatch 事件立即回 `{"op": 12}`。Ed25519 为纯 Python 实现，已通过 RFC 8032 与 QQ 官方示例向量测试。设置 `QQBOT_WEBHOOK_REPLY=0` 可关闭自动回复，仅写日志。
+
 ## 破坏性重构说明（v3.0）
 
 - **移除旧接口与参数**：删除 `GET/POST /qqbot/send`、`Authorization: Bearer` 鉴权、`{"msg": ...}` 请求体及 `QQBOT_USER_ID` / `QQBOT_ACCESS_KEY` 环境变量。
@@ -54,6 +64,7 @@ curl -s -X POST "https://push.9527.tr/bot<你的token>/sendMessage" \
 | `QQBOT_APP_SECRET` | QQ 开放平台机器人 AppSecret |
 | `QQBOT_TOKEN` | 自定义接口鉴权 `<token>`（用于 `/bot<token>/sendMessage`，请使用高强度随机串） |
 | `QQBOT_PORT` | 可选，默认 `8100` |
+| `QQBOT_WEBHOOK_REPLY` | 可选，默认 `1`；设为 `0` 时 Webhook 收到消息只写日志不回复 chat_id |
 | `QQBOT_BIND` | 可选，监听地址，默认 `127.0.0.1`（反代在 Docker 中时可设为 Docker 网桥网关地址） |
 
 ## 部署（Linux + systemd + Caddy）

@@ -240,5 +240,94 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(m._token_expire, 0.0)
 
 
+    # ---- Webhook ----
+    def post_webhook(self, payload, secret=None, timestamp='1725442341', headers=None):
+        raw = json.dumps(payload).encode('utf-8')
+        seed = m.webhook_seed(secret)
+        sig = m.ed25519_sign(seed, timestamp.encode() + raw).hex()
+        h = {'Content-Type': 'application/json', 'X-Signature-Ed25519': sig,
+             'X-Signature-Timestamp': timestamp, 'X-Bot-Appid': 'test-app-id'}
+        h.update(headers or {})
+        return self.request('/qqbot/webhook', raw, h)
+
+    def test_ed25519_rfc8032_vector(self):
+        seed = bytes.fromhex('9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60')
+        pub = bytes.fromhex('d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a')
+        sig = bytes.fromhex('e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155'
+                            '5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b')
+        self.assertEqual(m.ed25519_public_key(seed), pub)
+        self.assertEqual(m.ed25519_sign(seed, b''), sig)
+        self.assertTrue(m.ed25519_verify(pub, b'', sig))
+        self.assertFalse(m.ed25519_verify(pub, b'x', sig))
+
+    def test_qq_official_signature_vectors(self):
+        seed = m.webhook_seed('naOC0ocQE3shWLAfffVLB1rhYPG7')
+        self.assertEqual(seed, b'naOC0ocQE3shWLAfffVLB1rhYPG7naOC')
+        pub = m.ed25519_public_key(seed)
+        self.assertEqual(list(pub), [215, 195, 98, 254, 120, 174, 248, 31, 242, 50, 135, 180, 147, 98, 139, 93,
+                                     176, 42, 60, 79, 227, 11, 33, 94, 77, 25, 96, 155, 93, 118, 103, 58])
+        validation = m.ed25519_sign(m.webhook_seed('DG5g3B4j9X2KOErG'), b'1725442341Arq0D5A61EgUu4OxUvOp').hex()
+        self.assertTrue(validation.startswith('87befc99c42c651b3aac0278e71ada33'))
+
+    def test_webhook_validation_op13(self):
+        status, data = self.post_webhook({'op': 13, 'd': {'plain_token': 'Arq0D5A61EgUu4OxUvOp', 'event_ts': '1725442341'}})
+        self.assertEqual(status, 200)
+        self.assertEqual(data['plain_token'], 'Arq0D5A61EgUu4OxUvOp')
+        expected = m.ed25519_sign(m.webhook_seed(), b'1725442341Arq0D5A61EgUu4OxUvOp').hex()
+        self.assertEqual(data['signature'], expected)
+        self.send.assert_not_called()
+
+    def test_webhook_rejects_bad_or_missing_signature(self):
+        payload = {'op': 13, 'd': {'plain_token': 'abc', 'event_ts': '1'}}
+        status, _ = self.post_webhook(payload, secret='wrong-secret')
+        self.assertEqual(status, 401)
+        raw = json.dumps(payload).encode()
+        status, _ = self.request('/qqbot/webhook', raw, {'Content-Type': 'application/json'})
+        self.assertEqual(status, 401)
+        status, _ = self.post_webhook(payload, headers={'X-Bot-Appid': 'other'})
+        self.assertEqual(status, 401)
+
+    def test_webhook_c2c_event_logs_and_replies_chat_id(self):
+        event = {'id': 'evt', 'op': 0, 's': 1, 't': 'C2C_MESSAGE_CREATE',
+                 'd': {'id': 'MSG_1', 'content': 'secret-content', 'author': {'user_openid': 'USER_OPENID_9'}}}
+        with patch('builtins.print') as log:
+            status, data = self.post_webhook(event)
+            for _ in range(50):
+                if self.send.called:
+                    break
+                time.sleep(0.02)
+            logged = str(log.call_args_list)
+        self.assertEqual((status, data), (200, {'op': 12}))
+        self.assertIn('USER_OPENID_9', logged)
+        self.assertNotIn('secret-content', logged)
+        self.send.assert_called_once_with('private', 'USER_OPENID_9', '你的 chat_id：USER_OPENID_9', msg_id='MSG_1')
+
+    def test_webhook_group_at_event(self):
+        event = {'op': 0, 't': 'GROUP_AT_MESSAGE_CREATE',
+                 'd': {'id': 'MSG_2', 'group_openid': 'GROUP_9', 'author': {'member_openid': 'M1'}}}
+        status, data = self.post_webhook(event)
+        for _ in range(50):
+            if self.send.called:
+                break
+            time.sleep(0.02)
+        self.assertEqual(status, 200)
+        self.send.assert_called_once_with('group', 'GROUP_9', '本群 chat_id：group:GROUP_9', msg_id='MSG_2')
+
+    def test_passive_reply_includes_msg_id(self):
+        self._send_patcher.stop()
+        calls = []
+
+        def fake_urlopen(req, timeout=15):
+            calls.append(json.loads(req.data.decode('utf-8')))
+            if req.full_url.endswith('/app/getAppAccessToken'):
+                return _FakeHTTPResponse({'access_token': 't', 'expires_in': 7200})
+            return _FakeHTTPResponse({'id': 'ROBOT1.0_x'})
+
+        with patch('urllib.request.urlopen', side_effect=fake_urlopen):
+            m.send_msg('private', 'U1', 'hi', msg_id='MSG_1')
+        self.assertEqual(calls[1]['msg_id'], 'MSG_1')
+        self.assertEqual(calls[1]['content'], 'hi')
+
+
 if __name__ == '__main__':
     unittest.main()
