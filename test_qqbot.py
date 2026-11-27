@@ -1,32 +1,66 @@
 import importlib.util
+import io
+import json
 import os
 from pathlib import Path
+import socket
 import threading
+import time
 import unittest
-import urllib.request
 import urllib.error
-import json
+import urllib.request
 from unittest.mock import patch
 
-os.environ.update(QQBOT_APP_ID='test-id', QQBOT_APP_SECRET='test-secret', QQBOT_USER_ID='test-user', QQBOT_ACCESS_KEY='test-access')
+os.environ.update(
+    QQBOT_APP_ID='test-app-id',
+    QQBOT_APP_SECRET='test-app-secret',
+    QQBOT_TOKEN='123456:test-bot-token',
+)
 spec = importlib.util.spec_from_file_location('relay', str(Path(__file__).resolve().with_name('qqbot_server.py')))
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 
+
+class _FakeHTTPResponse:
+    def __init__(self, payload, status=200, headers=None):
+        self._buf = io.BytesIO(json.dumps(payload).encode('utf-8'))
+        self.status = status
+        self.headers = headers or {}
+
+    def read(self, *args):
+        return self._buf.read(*args)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
 class RelayTests(unittest.TestCase):
     def setUp(self):
-        self.send = patch.object(m, 'send_msg', return_value={'id':'test-message'}).start()
+        m._token = None
+        m._token_expire = 0.0
+        self._send_patcher = patch.object(
+            m,
+            'send_msg',
+            return_value={'id': 'ROBOT1.0_test', 'timestamp': '2026-07-21T10:30:00+08:00'},
+        )
+        self.send = self._send_patcher.start()
         self.server = m.HTTPServer(('127.0.0.1', 0), m.Handler)
         self.worker = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.worker.start()
-        self.url = 'http://127.0.0.1:%s' % self.server.server_port
+        self.url = f'http://127.0.0.1:{self.server.server_port}'
+        self.endpoint = '/bot123456:test-bot-token/sendMessage'
 
     def tearDown(self):
-        self.server.shutdown(); self.server.server_close(); self.worker.join()
+        self.server.shutdown()
+        self.server.server_close()
+        self.worker.join()
         patch.stopall()
 
-    def request(self, path, data=None, headers=None):
-        req = urllib.request.Request(self.url+path, data=data, headers=headers or {})
+    def request(self, path, data=None, headers=None, method=None):
+        req = urllib.request.Request(self.url + path, data=data, headers=headers or {}, method=method)
         try:
             response = urllib.request.urlopen(req, timeout=3)
         except urllib.error.HTTPError as exc:
@@ -34,16 +68,83 @@ class RelayTests(unittest.TestCase):
         with response:
             return response.status, json.loads(response.read())
 
-    def test_invalid_unicode_returns_400(self):
-        headers = {'Authorization':'Bearer test-access','Content-Type':'application/json'}
-        status, data = self.request('/qqbot/send', json.dumps({'msg':'\ud800'}).encode(), headers)
-        self.assertEqual(status,400)
+    def post_json(self, payload, path=None):
+        raw = json.dumps(payload).encode('utf-8')
+        return self.request(path or self.endpoint, raw, {'Content-Type': 'application/json'})
+
+    def test_health(self):
+        status, data = self.request('/healthz')
+        self.assertEqual(status, 200)
+        self.assertTrue(data['ok'])
+        self.send.assert_not_called()
+
+    def test_send_plain_text_c2c(self):
+        status, data = self.post_json({
+            'chat_id': 'A1B2C3D4E5F6A1B2C3D4E5F6A1B2C3D4',
+            'text': '验证码 123456',
+        })
+        self.assertEqual(status, 200)
+        self.assertTrue(data['ok'])
+        self.assertEqual(data['result']['message_id'], 'ROBOT1.0_test')
+        self.assertEqual(data['result']['chat'], {'id': 'A1B2C3D4E5F6A1B2C3D4E5F6A1B2C3D4', 'type': 'private'})
+        self.send.assert_called_once_with('private', 'A1B2C3D4E5F6A1B2C3D4E5F6A1B2C3D4', '验证码 123456', markdown=False)
+
+    def test_send_markdown_and_encoded_token_path(self):
+        status, data = self.post_json(
+            {
+                'chat_id': 'A1B2C3D4E5F6A1B2C3D4E5F6A1B2C3D4',
+                'text': '**短信** 2026-11-27 10086',
+                'parse_mode': 'markdown',
+            },
+            path='/bot123456%3Atest-bot-token/sendMessage',
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(data['ok'])
+        self.send.assert_called_once_with(
+            'private',
+            'A1B2C3D4E5F6A1B2C3D4E5F6A1B2C3D4',
+            '**短信** 2026-11-27 10086',
+            markdown=True,
+        )
+
+    def test_send_group_target(self):
+        status, data = self.post_json({
+            'chat_id': 'group:B2C3D4E5F6A1B2C3D4E5F6A1B2C3D4E5',
+            'text': '群告警',
+            'parse_mode': 'MarkdownV2',
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(data['result']['chat'], {'id': 'B2C3D4E5F6A1B2C3D4E5F6A1B2C3D4E5', 'type': 'group'})
+        self.send.assert_called_once_with('group', 'B2C3D4E5F6A1B2C3D4E5F6A1B2C3D4E5', '群告警', markdown=True)
+
+    def test_auth_and_legacy_routes_rejected(self):
+        status, data = self.post_json({'chat_id': 'A1B2', 'text': 'hi'}, path='/botwrong-token/sendMessage')
+        self.assertEqual(status, 401)
+        self.assertFalse(data['ok'])
+        self.assertEqual(self.request('/qqbot/send?t=123&msg=hi')[0], 404)
+        self.assertEqual(self.request(self.endpoint)[0], 405)
+        self.assertEqual(self.post_json({'chat_id': 'A1B2', 'text': 'hi'}, path='/bot123456:test-bot-token/getMe')[0], 404)
+        self.send.assert_not_called()
+
+    def test_validation_errors(self):
+        bad_payloads = [
+            {'chat_id': '../evil', 'text': 'hi'},
+            {'chat_id': 'channel:123', 'text': 'hi'},
+            {'chat_id': True, 'text': 'hi'},
+            {'chat_id': 'A1B2', 'text': '   '},
+            {'chat_id': 'A1B2', 'text': 'hi', 'parse_mode': 'html'},
+            {'chat_id': 'A1B2', 'text': '\ud800'},
+        ]
+        for payload in bad_payloads:
+            with self.subTest(payload=payload):
+                status, _ = self.post_json(payload)
+                self.assertEqual(status, 400)
+        self.assertEqual(self.request(self.endpoint, b'{broken', {'Content-Type': 'application/json'})[0], 400)
+        self.assertEqual(self.request(self.endpoint, b'x' * 9000, {'Content-Type': 'application/json'})[0], 413)
         self.send.assert_not_called()
 
     def test_absolute_header_deadline(self):
-        import socket
-        import time
-        with patch.object(m, 'REQUEST_TIMEOUT', 0.2, create=True):
+        with patch.object(m, 'REQUEST_TIMEOUT', 0.2):
             sock = socket.create_connection(self.server.server_address, timeout=2)
             sock.sendall(b'GET /healthz HTTP/1.1\r\nX-Slow: ')
             time.sleep(0.35)
@@ -52,79 +153,92 @@ class RelayTests(unittest.TestCase):
                 self.assertEqual(sock.recv(4096), b'')
             finally:
                 sock.close()
-        self.assertEqual(self.request('/healthz')[0],200)
+        self.assertEqual(self.request('/healthz')[0], 200)
 
     def test_incomplete_authenticated_requests_never_send(self):
-        import socket
-        import time
-        body = b'{"msg":"do-not-send"}'
-        requests = [
-            b'GET /qqbot/send?t=test-access&msg=do-not-send HTTP/1.1\r\nX-Slow: ',
-            b'POST /qqbot/send HTTP/1.1\r\nAuthorization: Bearer test-access\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n' + body,
-        ]
-        for request in requests:
-            with self.subTest(request=request), patch.object(m, 'REQUEST_TIMEOUT', 0.15):
-                sock = socket.create_connection(self.server.server_address, timeout=2)
-                sock.sendall(request)
-                time.sleep(0.3)
-                sock.close()
-                time.sleep(0.05)
-                self.send.assert_not_called()
+        body = b'{"chat_id":"A1B2","text":"do-not-send"}'
+        raw_req = (
+            f'POST {self.endpoint} HTTP/1.1\r\n'
+            'Content-Type: application/json\r\n'
+            'Content-Length: 100\r\n\r\n'
+        ).encode('utf-8') + body
+        with patch.object(m, 'REQUEST_TIMEOUT', 0.15):
+            sock = socket.create_connection(self.server.server_address, timeout=2)
+            sock.sendall(raw_req)
+            time.sleep(0.3)
+            sock.close()
+            time.sleep(0.05)
+            self.send.assert_not_called()
 
     def test_short_body_rejected(self):
-        import socket
-        request = b'POST /qqbot/send HTTP/1.1\r\nAuthorization: Bearer test-access\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{"msg":"do-not-send"}'
+        raw_req = (
+            f'POST {self.endpoint} HTTP/1.1\r\n'
+            'Content-Type: application/json\r\n'
+            'Content-Length: 100\r\n\r\n'
+            '{"chat_id":"A1B2","text":"do-not-send"}'
+        ).encode('utf-8')
         with socket.create_connection(self.server.server_address, timeout=2) as sock:
-            sock.sendall(request)
+            sock.sendall(raw_req)
             sock.shutdown(socket.SHUT_WR)
             self.assertIn(b'400', sock.recv(4096))
         self.send.assert_not_called()
 
-    def test_health(self):
-        status, data = self.request('/healthz')
-        self.assertEqual(status, 200)
-        self.assertTrue(data['ok'])
-        self.send.assert_not_called()
-
-    def test_post_with_bearer(self):
-        status, data = self.request('/qqbot/send', json.dumps({'msg':'测试'}).encode(), {'Authorization':'Bearer test-access','Content-Type':'application/json'})
-        self.assertEqual(status, 200)
-        self.assertEqual(data['id'], 'test-message')
-        self.send.assert_called_once_with('测试')
-
-    def test_legacy_get_compatible(self):
-        with patch.object(m, 'ACCESS_KEY', 'test-access'):
-            status, data = self.request('/qqbot/send?t=test-access&msg=hello')
-            self.assertEqual(status, 200)
-            self.send.assert_called_once_with('hello')
-
-    def test_bad_key(self):
-        self.assertEqual(self.request('/qqbot/send?t=wrong&msg=hello')[0],403)
-        self.send.assert_not_called()
-
-    def test_invalid_json_and_large_body(self):
-        headers = {'Authorization':'Bearer test-access','Content-Type':'application/json'}
-        self.assertEqual(self.request('/qqbot/send', b'{broken', headers)[0],400)
-        self.assertEqual(self.request('/qqbot/send', b'x'*9000, headers)[0],413)
-        self.send.assert_not_called()
-
-    def test_empty_message(self):
-        headers = {'Authorization':'Bearer test-access','Content-Type':'application/json'}
-        self.assertEqual(self.request('/qqbot/send', b'{"msg":"  "}', headers)[0],400)
-        self.send.assert_not_called()
-
-    def test_safe_upstream_error(self):
-        self.send.side_effect = RuntimeError('secret-upstream-value')
-        with patch.object(m, 'ACCESS_KEY', 'test-access'):
-            status, data = self.request('/qqbot/send?t=test-access&msg=hello')
-        self.assertEqual(status,502)
-        self.assertNotIn('secret-upstream-value',str(data))
-
-    def test_log_does_not_leak_query(self):
+    def test_safe_upstream_error_and_log_redaction(self):
+        self.send.side_effect = m.UpstreamError('api_error', status=400, err_code=40054013, trace_id='trace-123')
         with patch('builtins.print') as log:
-            self.request('/qqbot/send?t=secret-key&msg=secret-message')
-            text = str(log.call_args_list)
-            self.assertNotIn('secret-key',text)
-            self.assertNotIn('secret-message',text)
+            status, data = self.post_json({'chat_id': 'A1B2', 'text': 'super-secret-sms'})
+            logged = str(log.call_args_list)
+        self.assertEqual(status, 502)
+        self.assertFalse(data['ok'])
+        self.assertNotIn('super-secret-sms', str(data))
+        self.assertNotIn('123456:test-bot-token', logged)
+        self.assertNotIn('super-secret-sms', logged)
+        self.assertIn('/bot***/sendMessage', logged)
+        self.assertIn('40054013', logged)
 
-if __name__ == '__main__': unittest.main()
+    def test_api_v2_token_and_message_protocol(self):
+        self._send_patcher.stop()
+        calls = []
+
+        def fake_urlopen(req, timeout=15):
+            calls.append((req.full_url, json.loads(req.data.decode('utf-8')), dict(req.header_items())))
+            if req.full_url.endswith('/app/getAppAccessToken'):
+                return _FakeHTTPResponse({'access_token': 'qq-v2-token', 'expires_in': '7200'})
+            return _FakeHTTPResponse({'id': 'ROBOT1.0_real', 'timestamp': '2026-11-27T12:00:00+08:00'})
+
+        with patch('urllib.request.urlopen', side_effect=fake_urlopen):
+            res = m.send_msg('group', 'GRP_OPENID_1', '# 标题\n正文', markdown=True)
+        self.assertEqual(res['id'], 'ROBOT1.0_real')
+        self.assertEqual(calls[0][0], 'https://api.bot.qq.com/app/getAppAccessToken')
+        self.assertEqual(calls[0][1], {'appId': 'test-app-id', 'clientSecret': 'test-app-secret'})
+        self.assertEqual(calls[1][0], 'https://api.bot.qq.com/v2/groups/GRP_OPENID_1/messages')
+        self.assertEqual(calls[1][1]['msg_type'], 2)
+        self.assertEqual(calls[1][1]['markdown'], {'content': '# 标题\n正文'})
+        self.assertNotIn('content', calls[1][1])
+        self.assertEqual(calls[1][2].get('Authorization'), 'QQBot qq-v2-token')
+
+    def test_api_v2_token_http_200_business_error(self):
+        with patch('urllib.request.urlopen', return_value=_FakeHTTPResponse({'code': 100016, 'message': 'invalid secret'})):
+            with self.assertRaises(m.UpstreamError) as ctx:
+                m.get_token()
+            self.assertEqual(ctx.exception.err_code, 100016)
+
+    def test_api_v2_401_invalidates_cached_token(self):
+        self._send_patcher.stop()
+        m._token = 'stale-token'
+        m._token_expire = time.monotonic() + 3600
+        err = urllib.error.HTTPError(
+            url='https://api.bot.qq.com/v2/users/U1/messages',
+            code=401,
+            msg='Unauthorized',
+            hdrs={'X-Tps-trace-ID': 'trace-401'},
+            fp=io.BytesIO(b'{"err_code":11241,"message":"bad token"}'),
+        )
+        with patch('urllib.request.urlopen', side_effect=err):
+            with self.assertRaises(m.UpstreamError):
+                m.send_msg('private', 'U1', 'hello', markdown=False)
+        self.assertEqual(m._token_expire, 0.0)
+
+
+if __name__ == '__main__':
+    unittest.main()

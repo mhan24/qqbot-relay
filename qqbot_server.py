@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""QQ 推送中转：兼容旧 GET，推荐带 Bearer 鉴权的 JSON POST。"""
+"""QQ Bot API v2 推送中转：兼容 Telegram Bot sendMessage 风格接口。"""
 import collections
 import hmac
 import json
 import os
+import re
 import socket
 import threading
 import time
@@ -12,17 +13,43 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+API_BASE = 'https://api.bot.qq.com'
 APP_ID = os.environ.get('QQBOT_APP_ID', '')
 APP_SECRET = os.environ.get('QQBOT_APP_SECRET', '')
-USER_ID = os.environ.get('QQBOT_USER_ID', '')
-ACCESS_KEY = os.environ.get('QQBOT_ACCESS_KEY', '')
-VERSION = '2.0'
+BOT_TOKEN = os.environ.get('QQBOT_TOKEN', '')
+VERSION = '3.0'
 MAX_BODY = 8192
 MAX_MESSAGE = 2000
 REQUEST_TIMEOUT = 12
+OPENID_RE = re.compile(r'^[A-Za-z0-9_-]{1,128}$')
+
 _token = None
-_token_expire = 0
+_token_expire = 0.0
 _token_lock = threading.Lock()
+_seq_lock = threading.Lock()
+_seq = int(time.time() * 1000) % 1_000_000_000
+
+
+class UpstreamError(RuntimeError):
+    def __init__(self, reason, status=None, err_code=None, trace_id=None):
+        super().__init__(reason)
+        self.status = status if isinstance(status, int) else None
+        self.err_code = err_code if isinstance(err_code, int) else None
+        self.trace_id = trace_id if isinstance(trace_id, str) and len(trace_id) <= 128 else None
+
+
+def _next_msg_seq():
+    global _seq
+    with _seq_lock:
+        _seq = (_seq % 2147483646) + 1
+        return _seq
+
+
+def _invalidate_token(bad_token):
+    global _token_expire
+    with _token_lock:
+        if _token == bad_token:
+            _token_expire = 0.0
 
 
 def get_token():
@@ -31,39 +58,108 @@ def get_token():
         now = time.monotonic()
         if _token and _token_expire > now + 60:
             return _token
-        body = json.dumps({'appId': APP_ID, 'clientSecret': APP_SECRET}).encode()
-        req = urllib.request.Request('https://bots.qq.com/app/getAppAccessToken',
-            data=body, headers={'Content-Type': 'application/json'}, method='POST')
+        body = json.dumps({'appId': APP_ID, 'clientSecret': APP_SECRET}).encode('utf-8')
+        req = urllib.request.Request(
+            f'{API_BASE}/app/getAppAccessToken',
+            data=body,
+            headers={'Content-Type': 'application/json; charset=utf-8'},
+            method='POST',
+        )
         with urllib.request.urlopen(req, timeout=15) as response:
             data = json.load(response)
+        if not isinstance(data, dict):
+            raise UpstreamError('invalid_token_response')
+        # getAppAccessToken 业务失败时 HTTP 状态码仍为 200，需优先检查 code。
+        if data.get('code') not in (None, 0):
+            raise UpstreamError('token_error', err_code=data.get('code'))
         token = data.get('access_token')
         if not isinstance(token, str) or not token:
-            raise ValueError('invalid token response')
+            raise UpstreamError('missing_access_token')
         expiry = int(data.get('expires_in', 7200))
         _token, _token_expire = token, now + max(0, expiry)
         return token
 
 
-def send_msg(content):
+def parse_target(chat_id):
+    if isinstance(chat_id, bool) or not isinstance(chat_id, (str, int)):
+        raise ValueError('invalid chat_id')
+    raw = str(chat_id).strip()
+    prefix, sep, openid = raw.partition(':')
+    if sep:
+        kind = prefix.lower()
+        if kind not in ('user', 'c2c', 'group'):
+            raise ValueError('invalid chat_id prefix')
+        chat_type = 'group' if kind == 'group' else 'private'
+    else:
+        openid = raw
+        chat_type = 'private'
+    if not OPENID_RE.fullmatch(openid):
+        raise ValueError('invalid openid')
+    return chat_type, openid
+
+
+def parse_mode_flag(parse_mode):
+    if parse_mode is None:
+        return False
+    if not isinstance(parse_mode, str):
+        raise ValueError('invalid parse_mode')
+    mode = parse_mode.strip().lower()
+    if not mode:
+        return False
+    if mode in ('markdown', 'markdownv2'):
+        return True
+    raise ValueError('unsupported parse_mode')
+
+
+def send_msg(chat_type, openid, text, markdown=False):
     token = get_token()
-    body = json.dumps({'content': content, 'msg_type': 0,
-        'msg_seq': time.time_ns() % 2147483647}, ensure_ascii=False).encode()
-    req = urllib.request.Request(f'https://api.sgroup.qq.com/v2/users/{USER_ID}/messages',
-        data=body, method='POST', headers={'Content-Type': 'application/json',
-        'Authorization': 'QQBot ' + token})
+    route = 'groups' if chat_type == 'group' else 'users'
+    payload = {'msg_seq': _next_msg_seq()}
+    if markdown:
+        payload['msg_type'] = 2
+        payload['markdown'] = {'content': text}
+    else:
+        payload['msg_type'] = 0
+        payload['content'] = text
+    body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+    req = urllib.request.Request(
+        f'{API_BASE}/v2/{route}/{openid}/messages',
+        data=body,
+        method='POST',
+        headers={
+            'Content-Type': 'application/json; charset=utf-8',
+            'Authorization': 'QQBot ' + token,
+        },
+    )
     # 不自动重试发送，避免超时后重复推送。
     try:
         with urllib.request.urlopen(req, timeout=15) as response:
+            status = getattr(response, 'status', 200)
+            headers = getattr(response, 'headers', None)
+            trace_id = headers.get('X-Tps-trace-ID') if headers else None
             result = json.load(response)
     except urllib.error.HTTPError as exc:
         if exc.code == 401:
-            global _token_expire
-            with _token_lock:
-                if _token == token:
-                    _token_expire = 0
-        raise
-    if not isinstance(result, dict) or not result.get('id'):
-        raise ValueError('invalid message response')
+            _invalidate_token(token)
+        err_code = None
+        trace_id = exc.headers.get('X-Tps-trace-ID') if exc.headers else None
+        try:
+            err_data = json.loads(exc.read(4096))
+            if isinstance(err_data, dict):
+                err_code = err_data.get('err_code', err_data.get('code'))
+                trace_id = err_data.get('trace_id') or trace_id
+        except Exception:
+            pass
+        raise UpstreamError('http_error', status=exc.code, err_code=err_code, trace_id=trace_id) from None
+
+    if not isinstance(result, dict):
+        raise UpstreamError('invalid_json', status=status, trace_id=trace_id)
+    err_code = result.get('err_code', result.get('code'))
+    trace_id = result.get('trace_id') or trace_id
+    if err_code in (11241, 11242):
+        _invalidate_token(token)
+    if status != 200 or err_code not in (None, 0) or not isinstance(result.get('id'), str) or not result['id']:
+        raise UpstreamError('api_error', status=status, err_code=err_code, trace_id=trace_id)
     return result
 
 
@@ -111,7 +207,27 @@ class HTTPServer(ThreadingHTTPServer):
 
     def handle_error(self, request, client_address):
         # 避免异常堆栈意外输出密钥或消息正文。
-        print(json.dumps({'event':'handler_error'}, ensure_ascii=False), flush=True)
+        print(json.dumps({'event': 'handler_error'}, ensure_ascii=False), flush=True)
+
+
+def _parse_bot_route(path):
+    clean = urllib.parse.urlsplit(path).path
+    if not clean.startswith('/bot'):
+        return None, None
+    token_part, sep, method = clean[4:].partition('/')
+    if not sep or '/' in method or not method:
+        return urllib.parse.unquote(token_part), None
+    return urllib.parse.unquote(token_part), method
+
+
+def _safe_route(path):
+    clean = urllib.parse.urlsplit(path).path
+    if clean in ('/', '/healthz'):
+        return clean
+    if clean.startswith('/bot'):
+        _, method = _parse_bot_route(path)
+        return '/bot***/sendMessage' if method == 'sendMessage' else '/bot***'
+    return 'other'
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -149,13 +265,16 @@ class Handler(BaseHTTPRequestHandler):
     def parse_request(self):
         # stdlib 的头解析会接受 EOF，显式要求结束请求头的空行。
         original = self.rfile
+
         class HeaderReader:
             complete = False
+
             def readline(reader, size=-1):
                 line = original.readline(size)
                 if line in (b'\r\n', b'\n'):
                     reader.complete = True
                 return line
+
         reader = HeaderReader()
         self.rfile = reader
         try:
@@ -178,46 +297,47 @@ class Handler(BaseHTTPRequestHandler):
             return True
 
     def do_GET(self):
-        if len(self.path) > 12288:
-            self._resp(414, {'error': 'URI too long'})
+        if len(self.path) > 2048:
+            self._err(414, 'URI Too Long')
             return
-        parsed = urllib.parse.urlsplit(self.path)
-        if parsed.path in ('/', '/healthz'):
+        clean = urllib.parse.urlsplit(self.path).path
+        if clean in ('/', '/healthz'):
             self._resp(200, {'ok': True, 'service': 'qqbot', 'version': VERSION})
             return
-        if parsed.path != '/qqbot/send':
-            self._resp(404, {'error': 'not found'})
+        if clean.startswith('/bot'):
+            self._err(405, 'Method Not Allowed')
             return
-        try:
-            query = urllib.parse.parse_qs(parsed.query, max_num_fields=10)
-        except ValueError:
-            self._resp(400, {'error': 'invalid query'})
-            return
-        if not self._auth(query.get('t', [''])[0]):
-            return
-        self._send(query.get('msg', [''])[0])
+        self._err(404, 'Not Found')
 
     def do_POST(self):
-        if urllib.parse.urlsplit(self.path).path != '/qqbot/send':
-            self._resp(404, {'error': 'not found'})
+        if len(self.path) > 2048:
+            self._err(414, 'URI Too Long')
             return
-        if not self._auth():
+        req_token, method = _parse_bot_route(self.path)
+        if req_token is None:
+            self._err(404, 'Not Found')
+            return
+        if not BOT_TOKEN or not hmac.compare_digest(req_token.encode('utf-8'), BOT_TOKEN.encode('utf-8')):
+            self._err(401, 'Unauthorized')
+            return
+        if method != 'sendMessage':
+            self._err(404, 'Not Found')
             return
         if self.headers.get('Transfer-Encoding'):
-            self._resp(400, {'error':'transfer encoding not supported'})
+            self._err(400, 'Bad Request: transfer encoding not supported')
             return
         if self.headers.get_content_type() != 'application/json':
-            self._resp(415, {'error': 'application/json required'})
+            self._err(415, 'Unsupported Media Type: application/json required')
             return
         try:
             size = int(self.headers.get('Content-Length', '0'))
             if size < 1:
                 raise ValueError()
         except ValueError:
-            self._resp(400, {'error': 'invalid content length'})
+            self._err(400, 'Bad Request: invalid content length')
             return
         if size > MAX_BODY:
-            self._resp(413, {'error': 'body too large'})
+            self._err(413, 'Payload Too Large: body too large')
             return
         try:
             raw = self.rfile.read(size)
@@ -225,47 +345,71 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError('incomplete body')
             data = json.loads(raw)
             if not isinstance(data, dict):
-                raise ValueError()
+                raise ValueError('json object required')
         except (ValueError, OSError):
-            self._resp(400, {'error': 'invalid JSON'})
+            self._err(400, 'Bad Request: invalid JSON')
             return
-        self._send(data.get('msg'))
+        self._handle_send(data)
 
-    def _auth(self, legacy_key=''):
-        auth = self.headers.get('Authorization', '')
-        key = auth[7:] if auth.startswith('Bearer ') else legacy_key
-        if not ACCESS_KEY or not hmac.compare_digest(key.encode(), ACCESS_KEY.encode()):
-            self._resp(403, {'error': 'bad key'})
-            return False
-        return True
-
-    def _send(self, msg):
-        if not isinstance(msg, str) or not msg.strip():
-            self._resp(400, {'error': 'msg required'})
+    def _handle_send(self, data):
+        try:
+            chat_type, openid = parse_target(data.get('chat_id'))
+        except ValueError:
+            self._err(400, 'Bad Request: invalid chat_id')
             return
         try:
-            encoded_size = len(msg.encode('utf-8'))
-        except UnicodeEncodeError:
-            self._resp(400, {'error': 'invalid message encoding'})
+            markdown = parse_mode_flag(data.get('parse_mode'))
+        except ValueError:
+            self._err(400, 'Bad Request: unsupported parse_mode')
             return
-        if len(msg) > MAX_MESSAGE or encoded_size > 8000:
-            self._resp(413, {'error': 'message too large'})
+        text = data.get('text')
+        if not isinstance(text, str) or not text.strip():
+            self._err(400, 'Bad Request: message text is empty')
+            return
+        try:
+            encoded_size = len(text.encode('utf-8'))
+        except UnicodeEncodeError:
+            self._err(400, 'Bad Request: invalid message encoding')
+            return
+        if len(text) > MAX_MESSAGE or encoded_size > 8000:
+            self._err(413, 'Payload Too Large: message too large')
             return
         if not self._commit_input():
             return
         if not self.server.allow_send():
-            self._resp(429, {'error': 'rate limit exceeded'})
+            self._err(429, 'Too Many Requests: rate limit exceeded')
             return
         try:
-            result = send_msg(msg)
-            self._resp(200, {'ok': True, 'id': result['id']})
+            upstream = send_msg(chat_type, openid, text, markdown=markdown)
         except Exception as exc:
-            print(json.dumps({'event': 'upstream_error', 'type': type(exc).__name__}), flush=True)
-            self._resp(502, {'ok': False, 'error': 'QQ upstream request failed'})
+            log_entry = {'event': 'upstream_error', 'type': type(exc).__name__}
+            if isinstance(exc, UpstreamError):
+                if exc.status is not None:
+                    log_entry['upstream_status'] = exc.status
+                if exc.err_code is not None:
+                    log_entry['err_code'] = exc.err_code
+                if exc.trace_id is not None:
+                    log_entry['trace_id'] = exc.trace_id
+            print(json.dumps(log_entry, ensure_ascii=False), flush=True)
+            self._err(502, 'Bad Gateway: QQ upstream request failed')
+            return
+
+        msg_id = upstream['id']
+        res = {
+            'message_id': msg_id,
+            'id': msg_id,
+            'chat': {'id': openid, 'type': chat_type},
+        }
+        if isinstance(upstream.get('timestamp'), str):
+            res['timestamp'] = upstream['timestamp']
+        self._resp(200, {'ok': True, 'result': res})
+
+    def _err(self, code, description):
+        self._resp(code, {'ok': False, 'error_code': code, 'description': description})
 
     def _resp(self, code, obj):
         self._read_timer.cancel()
-        body = json.dumps(obj, ensure_ascii=False).encode()
+        body = json.dumps(obj, ensure_ascii=False).encode('utf-8')
         self.send_response(code)
         self.send_header('Content-Type', 'application/json; charset=utf-8')
         self.send_header('Content-Length', str(len(body)))
@@ -280,20 +424,22 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def log_request(self, code='-', size='-'):
-        # 不记录原始 URL、query、Authorization 或消息正文。
-        path = urllib.parse.urlsplit(self.path).path
-        route = path if path in ('/', '/healthz', '/qqbot/send') else 'other'
-        print(json.dumps({'event':'request', 'method':self.command,
-            'route':route, 'status':code}), flush=True)
+        # 绝不记录路径中的 bot token、查询参数或消息正文。
+        print(json.dumps({
+            'event': 'request',
+            'method': self.command,
+            'route': _safe_route(self.path),
+            'status': code,
+        }), flush=True)
 
     def log_message(self, fmt, *args):
         # HTTP 解析错误也不输出用户可控的原始请求行。
-        print(json.dumps({'event':'http_error'}), flush=True)
+        print(json.dumps({'event': 'http_error'}), flush=True)
 
 
 if __name__ == '__main__':
-    if not all((APP_ID, APP_SECRET, USER_ID, ACCESS_KEY)):
-        raise SystemExit('Missing required QQBOT environment settings')
+    if not all((APP_ID, APP_SECRET, BOT_TOKEN)):
+        raise SystemExit('Missing required QQBOT environment settings (QQBOT_APP_ID, QQBOT_APP_SECRET, QQBOT_TOKEN)')
     port = int(os.environ.get('QQBOT_PORT', '8100'))
-    print(json.dumps({'event':'started', 'port':port, 'version':VERSION}), flush=True)
+    print(json.dumps({'event': 'started', 'port': port, 'version': VERSION}), flush=True)
     HTTPServer(('127.0.0.1', port), Handler).serve_forever()
