@@ -440,6 +440,7 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == '__main__':
     if not all((APP_ID, APP_SECRET, BOT_TOKEN)):
         raise SystemExit('Missing required QQBOT environment settings (QQBOT_APP_ID, QQBOT_APP_SECRET, QQBOT_TOKEN)')
+    bind = os.environ.get('QQBOT_BIND', '127.0.0.1')
     port = int(os.environ.get('QQBOT_PORT', '8100'))
-    print(json.dumps({'event': 'started', 'port': port, 'version': VERSION}), flush=True)
-    HTTPServer(('127.0.0.1', port), Handler).serve_forever()
+    print(json.dumps({'event': 'started', 'bind': bind, 'port': port, 'version': VERSION}), flush=True)
+    HTTPServer((bind, port), Handler).serve_forever()

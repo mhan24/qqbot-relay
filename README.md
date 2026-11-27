@@ -53,7 +53,8 @@ curl -s -X POST "https://push.9527.tr/bot<你的token>/sendMessage" \
 | `QQBOT_APP_ID` | QQ 开放平台机器人 AppID |
 | `QQBOT_APP_SECRET` | QQ 开放平台机器人 AppSecret |
 | `QQBOT_TOKEN` | 自定义接口鉴权 `<token>`（用于 `/bot<token>/sendMessage`，请使用高强度随机串） |
-| `QQBOT_PORT` | 可选，默认监听 `127.0.0.1:8100` |
+| `QQBOT_PORT` | 可选，默认 `8100` |
+| `QQBOT_BIND` | 可选，监听地址，默认 `127.0.0.1`（反代在 Docker 中时可设为 Docker 网桥网关地址） |
 
 ## 部署（Linux + systemd + Caddy）
 
