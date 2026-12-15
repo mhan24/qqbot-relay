@@ -4,7 +4,7 @@
 
 ## 特性
 
-- **Telegram 生态兼容**：支持 `GET/POST`、`application/json`、`application/x-www-form-urlencoded` 与 URL Query 参数；支持 `getMe` 验活、`sendMessage`、`sendPhoto`、`deleteMessage`、`reply_to_message_id` 与 `parse_mode=HTML` 自动转 Markdown。
+- **Telegram 生态兼容**：支持 `GET/POST`、`application/json`、`application/x-www-form-urlencoded`、`multipart/form-data` 与 URL Query 参数；支持 `getMe` 验活、`sendMessage`、`sendPhoto`（URL 或直接上传图片文件）、`deleteMessage`、`reply_to_message_id` 与 `parse_mode=HTML` 自动转 Markdown。
 - **QQ Bot API v2 深度适配**：
   - 单聊 / 群聊、纯文本（`msg_type=0`）、自定义 Markdown（`msg_type=2` + 可选 `keyboard`）、富媒体图片（两步 `/files` → `msg_type=7`）与消息撤回。
   - **URL 拦截自动降级**：命中 QQ `40054010`（外链拦截）时自动脱敏 URL 并重试一次，避免含链接的验证码短信丢失。
@@ -36,10 +36,15 @@ curl -s -X POST "https://<your-domain>/bot<QQBOT_TOKEN>/sendMessage" \
 
 ### 2. 发送图片 (`sendPhoto`)
 
+支持传公网图片 URL，或通过 `multipart/form-data`（`curl -F`）直接上传图片文件（最大 5 MiB）：
+
 ```sh
 curl -s -X POST "https://<your-domain>/bot<QQBOT_TOKEN>/sendPhoto" \
   -H "Content-Type: application/json" \
   -d '{"chat_id":"<chat_id>","photo":"https://example.com/image.png","caption":"说明文字"}'
+
+curl -s -X POST "https://<your-domain>/bot<QQBOT_TOKEN>/sendPhoto" \
+  -F "chat_id=<chat_id>" -F "photo=@/path/to/image.png" -F "caption=截图"
 ```
 
 ### 3. 撤回消息 (`deleteMessage`) 与连通性测试 (`getMe`)
@@ -60,7 +65,7 @@ curl -s -X POST "https://<your-domain>/bot<QQBOT_TOKEN>/deleteMessage" \
 
 ### 5. 健康检查
 
-`GET /` 或 `GET /healthz` 返回 `{"ok":true,"service":"qqbot","version":"4.1"}`。
+`GET /` 或 `GET /healthz` 返回 `{"ok":true,"service":"qqbot","version":"4.2"}`。
 
 ## 部署到 Cloudflare
 

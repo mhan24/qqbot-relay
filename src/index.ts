@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer";
 import {
   bytesToHex,
   ed25519SignWithKey,
@@ -23,8 +24,11 @@ import {
   type ChatType,
 } from "./qq";
 
-const VERSION = "4.1";
+const VERSION = "4.2";
 const MAX_BODY = 65536;
+const MAX_MULTIPART_PHOTO_BODY = 6 * 1024 * 1024;
+const MAX_PHOTO_FILE_BYTES = 5 * 1024 * 1024;
+const MAX_ID_LENGTH = 256;
 const WEBHOOK_MAX_BODY = 65536;
 const WEBHOOK_PATH = "/qqbot/webhook";
 const WEBHOOK_TIMESTAMP_WINDOW_SEC = 300;
@@ -64,9 +68,22 @@ function isDuplicateWebhookEvent(eventId: string): boolean {
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    const url = new URL(request.url);
-    const pathname = url.pathname;
-    const response = await routeRequest(request, url, env, ctx);
+    let pathname = "/";
+    let response: Response;
+    try {
+      const url = new URL(request.url);
+      pathname = url.pathname;
+      response = await routeRequest(request, url, env, ctx);
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          event: "unhandled_error",
+          type: err instanceof Error ? err.name : typeof err,
+          route: safeRoute(pathname),
+        }),
+      );
+      response = errorJson(500, "Internal Server Error");
+    }
 
     console.log(
       JSON.stringify({
@@ -127,7 +144,7 @@ async function routeRequest(
     return handleGetMe(env);
   }
 
-  const params = await parseMethodParams(request, url);
+  const params = await parseMethodParams(request, url, parsed.method === "sendPhoto");
   if (params instanceof Response) {
     return params;
   }
@@ -299,7 +316,7 @@ async function handleSendMessage(data: Record<string, unknown>, env: Env): Promi
     return errorJson(413, "Payload Too Large: message too large");
   }
 
-  const msgId = parseOptionalId(data.msg_id ?? data.reply_to_message_id);
+  const msgId = pickOptionalId(data.msg_id, data.reply_to_message_id);
   if (msgId instanceof Response) {
     return msgId;
   }
@@ -355,8 +372,24 @@ async function handleSendPhoto(data: Record<string, unknown>, env: Env): Promise
   }
 
   const photo = data.photo;
-  if (typeof photo !== "string" || photo.length === 0 || photo.length > 2048 || !isHttpUrl(photo)) {
-    return errorJson(400, "Bad Request: invalid photo url");
+  let photoUrl: string | undefined;
+  let photoBase64: string | undefined;
+
+  if (typeof photo === "string") {
+    if (photo.length === 0 || photo.length > 2048 || !isHttpUrl(photo)) {
+      return errorJson(400, "Bad Request: invalid photo url");
+    }
+    photoUrl = photo;
+  } else if (photo instanceof Blob) {
+    if (photo.size < 1) {
+      return errorJson(400, "Bad Request: empty photo file");
+    }
+    if (photo.size > MAX_PHOTO_FILE_BYTES) {
+      return errorJson(413, "Payload Too Large: photo file too large");
+    }
+    photoBase64 = Buffer.from(await photo.arrayBuffer()).toString("base64");
+  } else {
+    return errorJson(400, "Bad Request: invalid photo");
   }
 
   let caption: string | undefined;
@@ -375,7 +408,7 @@ async function handleSendPhoto(data: Record<string, unknown>, env: Env): Promise
     }
   }
 
-  const msgId = parseOptionalId(data.msg_id ?? data.reply_to_message_id);
+  const msgId = pickOptionalId(data.msg_id, data.reply_to_message_id);
   if (msgId instanceof Response) {
     return msgId;
   }
@@ -390,7 +423,8 @@ async function handleSendPhoto(data: Record<string, unknown>, env: Env): Promise
       appSecret: env.QQBOT_APP_SECRET,
       chatType: target.chatType,
       openid: target.openid,
-      photoUrl: photo,
+      photoUrl,
+      photoBase64,
       caption,
       msgId,
       eventId,
@@ -422,7 +456,7 @@ async function handleDeleteMessage(data: Record<string, unknown>, env: Env): Pro
   if (
     typeof rawMsgId !== "string" ||
     rawMsgId.trim().length === 0 ||
-    rawMsgId.length > 256 ||
+    rawMsgId.length > MAX_ID_LENGTH ||
     rawMsgId.includes("/") ||
     rawMsgId.includes("..") ||
     /[\r\n]/.test(rawMsgId)
@@ -466,7 +500,11 @@ function logUpstreamError(event: string, err: unknown): void {
   console.error(JSON.stringify(entry));
 }
 
-async function parseMethodParams(request: Request, url: URL): Promise<Record<string, unknown> | Response> {
+async function parseMethodParams(
+  request: Request,
+  url: URL,
+  allowFileUpload: boolean,
+): Promise<Record<string, unknown> | Response> {
   if (request.method === "GET") {
     return searchParamsToRecord(url.searchParams);
   }
@@ -494,11 +532,36 @@ async function parseMethodParams(request: Request, url: URL): Promise<Record<str
     }
   }
 
+  if (contentType === "multipart/form-data") {
+    const limit = allowFileUpload ? MAX_MULTIPART_PHOTO_BODY : MAX_BODY;
+    const contentLengthHeader = request.headers.get("Content-Length");
+    if (contentLengthHeader !== null) {
+      const declared = Number(contentLengthHeader);
+      if (!Number.isInteger(declared) || declared < 1) {
+        return errorJson(400, "Bad Request: invalid content length");
+      }
+      if (declared > limit) {
+        return errorJson(413, "Payload Too Large: body too large");
+      }
+    }
+    let form: FormData;
+    try {
+      form = await request.formData();
+    } catch {
+      return errorJson(400, "Bad Request: invalid multipart form data");
+    }
+    const out: Record<string, unknown> = {};
+    for (const [key, value] of form.entries()) {
+      out[key] = value;
+    }
+    return out;
+  }
+
   if (contentType === "" && Array.from(url.searchParams.keys()).length > 0) {
     return searchParamsToRecord(url.searchParams);
   }
 
-  return errorJson(415, "Unsupported Media Type: application/json or application/x-www-form-urlencoded required");
+  return errorJson(415, "Unsupported Media Type: application/json, application/x-www-form-urlencoded, or multipart/form-data required");
 }
 
 function searchParamsToRecord(params: URLSearchParams): Record<string, unknown> {
@@ -509,11 +572,16 @@ function searchParamsToRecord(params: URLSearchParams): Record<string, unknown> 
   return out;
 }
 
+function pickOptionalId(primary: unknown, fallback: unknown): string | undefined | Response {
+  const chosen = primary === undefined || primary === null || primary === "" ? fallback : primary;
+  return parseOptionalId(chosen);
+}
+
 function parseOptionalId(value: unknown): string | undefined | Response {
   if (value === undefined || value === null || value === "") {
     return undefined;
   }
-  if (typeof value !== "string" || value.length > 128) {
+  if (typeof value !== "string" || value.length > MAX_ID_LENGTH) {
     return errorJson(400, "Bad Request: invalid id field");
   }
   return value;

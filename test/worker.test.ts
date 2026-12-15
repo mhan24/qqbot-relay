@@ -165,7 +165,7 @@ describe("QQ Bot Relay Worker", () => {
   it("responds to health checks and getMe", async () => {
     const res = await dispatch(new Request("https://push.9527.tr/healthz"));
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ ok: true, service: "qqbot", version: "4.1" });
+    expect(await res.json()).toEqual({ ok: true, service: "qqbot", version: "4.2" });
     expect(res.headers.get("Cache-Control")).toBe("no-store");
     expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
 
@@ -213,6 +213,18 @@ describe("QQ Bot Relay Worker", () => {
     const getRes = await dispatch(new Request(`${ENDPOINT}?chat_id=U2&text=hello+from+get`));
     expect(getRes.status).toBe(200);
     expect(calls[3].body.content).toBe("hello from get");
+
+    // multipart/form-data with empty msg_id falling back to long reply_to_message_id
+    const longReplyId = `ROBOT1.0_${"x".repeat(150)}`;
+    const formData = new FormData();
+    formData.set("chat_id", "U3");
+    formData.set("text", "multipart ok");
+    formData.set("msg_id", "");
+    formData.set("reply_to_message_id", longReplyId);
+    const mpRes = await dispatch(new Request(ENDPOINT, { method: "POST", body: formData }));
+    expect(mpRes.status).toBe(200);
+    expect(calls[4].body.content).toBe("multipart ok");
+    expect(calls[4].body.msg_id).toBe(longReplyId);
   });
 
   it("passes through keyboard and event_id on markdown sendMessage", async () => {
@@ -288,6 +300,26 @@ describe("QQ Bot Relay Worker", () => {
     expect(calls[2].body.msg_type).toBe(7);
     expect(calls[2].body.media).toEqual({ file_info: "FILE_INFO_XYZ" });
     expect(calls[2].body.content).toBe("监控截图");
+
+    // Direct multipart binary file upload -> base64 file_data
+    const photoForm = new FormData();
+    photoForm.set("chat_id", "U2");
+    photoForm.set("photo", new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], "pic.png", { type: "image/png" }));
+    photoForm.set("caption", "二进制图片");
+    const uploadRes = await dispatch(new Request(`${BASE}/sendPhoto`, { method: "POST", body: photoForm }));
+    expect(uploadRes.status).toBe(200);
+    expect(calls[3].url).toBe("https://api.bot.qq.com/v2/users/U2/files");
+    expect(calls[3].body).toEqual({ file_type: 1, file_data: "iVBORw==", srv_send_msg: false });
+    expect(calls[4].body.content).toBe("二进制图片");
+  });
+
+  it("returns structured JSON 500 on unexpected runtime errors", async () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(crypto.subtle, "digest").mockRejectedValueOnce(new Error("boom"));
+    const res = await dispatch(postJson(ENDPOINT, { chat_id: "U1", text: "hi" }));
+    expect(res.status).toBe(500);
+    expect(await res.json()).toEqual({ ok: false, error_code: 500, description: "Internal Server Error" });
+    expect(errSpy).toHaveBeenCalled();
   });
 
   it("supports deleteMessage via QQ DELETE endpoint", async () => {

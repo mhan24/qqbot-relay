@@ -34,7 +34,8 @@ export interface SendPhotoOptions {
   appSecret: string;
   chatType: ChatType;
   openid: string;
-  photoUrl: string;
+  photoUrl?: string;
+  photoBase64?: string;
   caption?: string;
   msgId?: string;
   eventId?: string;
@@ -233,6 +234,18 @@ export async function sendMessageChunks(
 
 export async function sendPhoto(opts: SendPhotoOptions): Promise<QQMessageResult> {
   const route = opts.chatType === "group" ? "groups" : "users";
+  const uploadPayload: Record<string, unknown> = {
+    file_type: 1,
+    srv_send_msg: false,
+  };
+  if (opts.photoBase64) {
+    uploadPayload.file_data = opts.photoBase64;
+  } else if (opts.photoUrl) {
+    uploadPayload.url = opts.photoUrl;
+  } else {
+    throw new Error("missing photo source");
+  }
+
   const fileInfo = await withAutoRefresh(opts.appId, opts.appSecret, async (token) => {
     const response = await fetch(`${API_BASE}/v2/${route}/${opts.openid}/files`, {
       method: "POST",
@@ -240,11 +253,7 @@ export async function sendPhoto(opts: SendPhotoOptions): Promise<QQMessageResult
         "Content-Type": "application/json; charset=utf-8",
         Authorization: `QQBot ${token}`,
       },
-      body: JSON.stringify({
-        file_type: 1,
-        url: opts.photoUrl,
-        srv_send_msg: false,
-      }),
+      body: JSON.stringify(uploadPayload),
       signal: AbortSignal.timeout(15_000),
     });
 
