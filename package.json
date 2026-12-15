@@ -1,0 +1,23 @@
+{
+  "name": "qqbot",
+  "version": "4.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "cf dev",
+    "build": "cf build",
+    "deploy": "cf deploy",
+    "types": "cf workers types",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "^2.0.3",
+    "@cloudflare/vitest-plugin": "^1.11.3",
+    "@types/node": "^26.6.12",
+    "cf": "^1.1.0",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.3",
+    "vitest": "^4.1.0"
+  }
+}
