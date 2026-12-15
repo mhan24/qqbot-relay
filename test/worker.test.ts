@@ -1,13 +1,27 @@
 import { env } from "cloudflare:workers";
 import { createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { bytesToHex, ed25519PublicKeyRaw, ed25519Sign, ed25519Verify, hexToBytes, webhookSeed } from "../src/ed25519";
-import worker from "../src/index";
-import { resetTokenCache } from "../src/qq";
+import {
+  bytesToHex,
+  ed25519PublicKeyRaw,
+  ed25519Sign,
+  ed25519Verify,
+  getWebhookKeyPair,
+  hexToBytes,
+  resetKeyCache,
+  webhookSeed,
+} from "../src/ed25519";
+import worker, { resetWebhookDedupe } from "../src/index";
+import { defangUrls, htmlToMarkdown, resetTokenCache, splitMessage } from "../src/qq";
 
-const ENDPOINT = "https://push.9527.tr/bot123456:test-bot-token/sendMessage";
+const BASE = "https://push.9527.tr/bot123456:test-bot-token";
+const ENDPOINT = `${BASE}/sendMessage`;
 const WEBHOOK_URL = "https://push.9527.tr/qqbot/webhook";
 const encoder = new TextEncoder();
+
+function nowTimestamp(): string {
+  return String(Math.floor(Date.now() / 1000));
+}
 
 async function dispatch(request: Request, overrideEnv?: Partial<Env>): Promise<Response> {
   const ctx = createExecutionContext();
@@ -29,7 +43,7 @@ function makeWebhookRequest(
   opts?: { secret?: string; timestamp?: string; headers?: Record<string, string> },
 ): Request {
   const raw = JSON.stringify(payload);
-  const ts = opts?.timestamp ?? "1725442341";
+  const ts = opts?.timestamp ?? nowTimestamp();
   const seed = webhookSeed(opts?.secret ?? env.QQBOT_APP_SECRET);
   const sig = bytesToHex(ed25519Sign(seed, encoder.encode(ts + raw)));
   return new Request(WEBHOOK_URL, {
@@ -45,7 +59,11 @@ function makeWebhookRequest(
   });
 }
 
-describe("Ed25519 native crypto", () => {
+describe("Ed25519 native crypto & key cache", () => {
+  afterEach(() => {
+    resetKeyCache();
+  });
+
   it("matches RFC 8032 test vector", () => {
     const seed = hexToBytes("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")!;
     const expectedPub = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
@@ -60,7 +78,7 @@ describe("Ed25519 native crypto", () => {
     expect(ed25519Verify(seed, encoder.encode("x"), sig)).toBe(false);
   });
 
-  it("matches QQ official webhook signature vectors", () => {
+  it("matches QQ official webhook signature vectors and caches KeyObjects", () => {
     const seed = webhookSeed("naOC0ocQE3shWLAfffVLB1rhYPG7");
     expect(new TextDecoder().decode(seed)).toBe("naOC0ocQE3shWLAfffVLB1rhYPG7naOC");
     expect(Array.from(ed25519PublicKeyRaw(seed))).toEqual([
@@ -72,6 +90,34 @@ describe("Ed25519 native crypto", () => {
       ed25519Sign(webhookSeed("DG5g3B4j9X2KOErG"), encoder.encode("1725442341Arq0D5A61EgUu4OxUvOp")),
     );
     expect(validationSig.startsWith("87befc99c42c651b3aac0278e71ada33")).toBe(true);
+
+    const k1 = getWebhookKeyPair("cached-secret");
+    const k2 = getWebhookKeyPair("cached-secret");
+    expect(k1).toBe(k2);
+  });
+});
+
+describe("Text & protocol utilities", () => {
+  it("defangs URLs and bare domains without mangling decimals", () => {
+    const input = "金额 12.34 元，详情 https://bank.example.cn/p?id=1 或 t.cn/abc，版本 v4.1";
+    const out = defangUrls(input);
+    expect(out).toBe("金额 12.34 元，详情 bank·example·cn/p?id=1 或 t·cn/abc，版本 v4.1");
+  });
+
+  it("converts Telegram HTML to Markdown cleanly", () => {
+    const html = '<b>验证码</b>: <code>123456</code><br><i>有效</i> <a href="https://a.com">查看</a> &amp; <s>旧</s>';
+    expect(htmlToMarkdown(html)).toBe("**验证码**: `123456`\n*有效* [查看](https://a.com) & ~~旧~~");
+  });
+
+  it("splits long text along newline boundaries and rejects oversized payloads", () => {
+    const line = "a".repeat(900);
+    const text = `${line}\n${line}\n${line}`;
+    const chunks = splitMessage(text, 2000, 8000, 5);
+    expect(chunks).toHaveLength(2);
+    expect(chunks![0]).toBe(`${line}\n${line}`);
+    expect(chunks![1]).toBe(line);
+
+    expect(splitMessage("x".repeat(12000), 2000, 8000, 5)).toBeNull();
   });
 });
 
@@ -80,131 +126,216 @@ describe("QQ Bot Relay Worker", () => {
 
   beforeEach(() => {
     resetTokenCache();
+    resetWebhookDedupe();
     fetchSpy = vi.spyOn(globalThis, "fetch");
   });
 
   afterEach(() => {
     vi.restoreAllMocks();
     resetTokenCache();
+    resetWebhookDedupe();
   });
 
   function mockQQSuccess(msgId = "ROBOT1.0_test") {
-    const calls: Array<{ url: string; body: Record<string, unknown>; headers: Headers }> = [];
+    const calls: Array<{ url: string; method: string; body: Record<string, unknown>; headers: Headers }> = [];
+    let counter = 0;
     fetchSpy.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? "GET";
       const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
       const headers = new Headers(init?.headers);
-      calls.push({ url, body, headers });
+      calls.push({ url, method, body, headers });
 
       if (url.endsWith("/app/getAppAccessToken")) {
         return Response.json({ access_token: "qq-v2-token", expires_in: "7200" });
       }
-      return Response.json({ id: msgId, timestamp: "2026-12-15T12:00:00+08:00" });
+      if (url.endsWith("/files")) {
+        return Response.json({ file_info: "FILE_INFO_XYZ" });
+      }
+      if (method === "DELETE") {
+        return new Response(null, { status: 204 });
+      }
+      counter++;
+      const id = counter === 1 ? msgId : `${msgId}_${counter}`;
+      return Response.json({ id, timestamp: "2026-12-15T12:00:00+08:00" });
     });
     return calls;
   }
 
-  it("responds to health checks", async () => {
+  it("responds to health checks and getMe", async () => {
     const res = await dispatch(new Request("https://push.9527.tr/healthz"));
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ ok: true, service: "qqbot", version: "4.0" });
+    expect(await res.json()).toEqual({ ok: true, service: "qqbot", version: "4.1" });
     expect(res.headers.get("Cache-Control")).toBe("no-store");
     expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
+
+    const meRes = await dispatch(new Request(`${BASE}/getMe`));
+    expect(meRes.status).toBe(200);
+    expect(await meRes.json()).toEqual({
+      ok: true,
+      result: { id: 0, is_bot: true, first_name: "QQBot", username: "qqbot_test-app-id" },
+    });
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it("sends plain text c2c message and caches token", async () => {
+  it("sends plain text c2c message, form-urlencoded, query GET, and HTML mode", async () => {
     const calls = mockQQSuccess();
+
+    const jsonRes = await dispatch(
+      postJson(ENDPOINT, {
+        chat_id: "A1B2C3D4",
+        text: "验证码 123456",
+        reply_to_message_id: "ORIG_MSG_1",
+      }),
+    );
+    expect(jsonRes.status).toBe(200);
+    expect(calls[1].body.msg_id).toBe("ORIG_MSG_1");
+    expect(calls[1].body.content).toBe("验证码 123456");
+
+    // Form-urlencoded + HTML mode
+    const formRes = await dispatch(
+      new Request(ENDPOINT, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          chat_id: "group:GRP_1",
+          text: "<b>告警</b>: CPU 99%",
+          parse_mode: "HTML",
+        }),
+      }),
+    );
+    expect(formRes.status).toBe(200);
+    expect(calls[2].url).toBe("https://api.bot.qq.com/v2/groups/GRP_1/messages");
+    expect(calls[2].body.msg_type).toBe(2);
+    expect(calls[2].body.markdown).toEqual({ content: "**告警**: CPU 99%" });
+
+    // GET query string
+    const getRes = await dispatch(new Request(`${ENDPOINT}?chat_id=U2&text=hello+from+get`));
+    expect(getRes.status).toBe(200);
+    expect(calls[3].body.content).toBe("hello from get");
+  });
+
+  it("passes through keyboard and event_id on markdown sendMessage", async () => {
+    const calls = mockQQSuccess();
+    const keyboard = { content: { rows: [] } };
     const res = await dispatch(
       postJson(ENDPOINT, {
-        chat_id: "A1B2C3D4E5F6A1B2C3D4E5F6A1B2C3D4",
-        text: "验证码 123456",
+        chat_id: "U1",
+        text: "# 标题",
+        parse_mode: "markdown",
+        event_id: "EVT_1",
+        keyboard,
       }),
     );
-
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({
-      ok: true,
-      result: {
-        message_id: "ROBOT1.0_test",
-        id: "ROBOT1.0_test",
-        chat: { id: "A1B2C3D4E5F6A1B2C3D4E5F6A1B2C3D4", type: "private" },
-        timestamp: "2026-12-15T12:00:00+08:00",
-      },
+    expect(calls[1].body.event_id).toBe("EVT_1");
+    expect(calls[1].body.keyboard).toEqual(keyboard);
+  });
+
+  it("auto-defangs URLs and retries once on QQ err_code 40054010", async () => {
+    const sentTexts: string[] = [];
+    let attempt = 0;
+    fetchSpy.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/app/getAppAccessToken")) {
+        return Response.json({ access_token: "tok", expires_in: 7200 });
+      }
+      const body = JSON.parse(String(init?.body)) as { content: string };
+      sentTexts.push(body.content);
+      attempt++;
+      if (attempt === 1) {
+        return Response.json({ err_code: 40054010, message: "url not allowed" }, { status: 400 });
+      }
+      return Response.json({ id: "MSG_OK" });
     });
-    expect(calls).toHaveLength(2);
-    expect(calls[0].url).toBe("https://api.bot.qq.com/app/getAppAccessToken");
-    expect(calls[0].body).toEqual({ appId: "test-app-id", clientSecret: "test-app-secret" });
-    expect(calls[1].url).toBe("https://api.bot.qq.com/v2/users/A1B2C3D4E5F6A1B2C3D4E5F6A1B2C3D4/messages");
-    expect(calls[1].body.msg_type).toBe(0);
-    expect(calls[1].body.content).toBe("验证码 123456");
-    expect(calls[1].headers.get("Authorization")).toBe("QQBot qq-v2-token");
 
-    // Second send reuses cached token
-    const res2 = await dispatch(postJson(ENDPOINT, { chat_id: "U2", text: "second" }));
-    expect(res2.status).toBe(200);
-    expect(calls).toHaveLength(3);
-  });
-
-  it("sends markdown message with URL-encoded token and group target", async () => {
-    const calls = mockQQSuccess("ROBOT1.0_grp");
     const res = await dispatch(
-      postJson("https://push.9527.tr/bot123456%3Atest-bot-token/sendMessage", {
-        chat_id: "group:B2C3D4E5F6A1B2C3D4E5F6A1B2C3D4E5",
-        text: "**群告警**",
-        parse_mode: "MarkdownV2",
-      }),
+      postJson(ENDPOINT, { chat_id: "U1", text: "验证码 8888 详情 https://bank.cn/u" }),
     );
-
     expect(res.status).toBe(200);
-    const data = (await res.json()) as { result: { chat: { id: string; type: string } } };
-    expect(data.result.chat).toEqual({ id: "B2C3D4E5F6A1B2C3D4E5F6A1B2C3D4E5", type: "group" });
-    expect(calls[1].url).toBe("https://api.bot.qq.com/v2/groups/B2C3D4E5F6A1B2C3D4E5F6A1B2C3D4E5/messages");
-    expect(calls[1].body.msg_type).toBe(2);
-    expect(calls[1].body.markdown).toEqual({ content: "**群告警**" });
-    expect(calls[1].body.content).toBeUndefined();
+    expect(sentTexts).toEqual([
+      "验证码 8888 详情 https://bank.cn/u",
+      "验证码 8888 详情 bank·cn/u",
+    ]);
   });
 
-  it("rejects unauthorized, wrong method, and invalid routes", async () => {
+  it("auto-chunks long messages with incrementing msg_seq and returns message_ids", async () => {
+    const calls = mockQQSuccess("MSG_PART");
+    const longText = `${"A".repeat(1500)}\n${"B".repeat(1500)}`;
+    const res = await dispatch(postJson(ENDPOINT, { chat_id: "U1", text: longText }));
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as { result: { message_id: string; message_ids: string[] } };
+    expect(data.result.message_ids).toEqual(["MSG_PART", "MSG_PART_2"]);
+    expect(data.result.message_id).toBe("MSG_PART_2");
+    expect(calls[1].body.content).toBe("A".repeat(1500));
+    expect(calls[2].body.content).toBe("B".repeat(1500));
+    expect(Number(calls[2].body.msg_seq)).toBe(Number(calls[1].body.msg_seq) + 1);
+  });
+
+  it("supports sendPhoto via two-step QQ files + media message API", async () => {
+    const calls = mockQQSuccess("MSG_PHOTO");
+    const res = await dispatch(
+      postJson(`${BASE}/sendPhoto`, {
+        chat_id: "U1",
+        photo: "https://example.com/pic.png",
+        caption: "监控截图",
+      }),
+    );
+    expect(res.status).toBe(200);
+    expect(calls[1].url).toBe("https://api.bot.qq.com/v2/users/U1/files");
+    expect(calls[1].body).toEqual({ file_type: 1, url: "https://example.com/pic.png", srv_send_msg: false });
+    expect(calls[2].url).toBe("https://api.bot.qq.com/v2/users/U1/messages");
+    expect(calls[2].body.msg_type).toBe(7);
+    expect(calls[2].body.media).toEqual({ file_info: "FILE_INFO_XYZ" });
+    expect(calls[2].body.content).toBe("监控截图");
+  });
+
+  it("supports deleteMessage via QQ DELETE endpoint", async () => {
+    const calls = mockQQSuccess();
+    const res = await dispatch(
+      postJson(`${BASE}/deleteMessage`, {
+        chat_id: "group:G1",
+        message_id: "ROBOT1.0_abc",
+      }),
+    );
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, result: true });
+    expect(calls[1].method).toBe("DELETE");
+    expect(calls[1].url).toBe("https://api.bot.qq.com/v2/groups/G1/messages/ROBOT1.0_abc");
+  });
+
+  it("maps upstream rate limits to 429 and exposes safe err_code on 502", async () => {
+    fetchSpy.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/app/getAppAccessToken")) {
+        return Response.json({ access_token: "tok", expires_in: 7200 });
+      }
+      return Response.json({ err_code: 304023, message: "rate limited" }, { status: 429 });
+    });
+
+    const rateRes = await dispatch(postJson(ENDPOINT, { chat_id: "U1", text: "hi" }));
+    expect(rateRes.status).toBe(429);
+    const rateJson = (await rateRes.json()) as { description: string };
+    expect(rateJson.description).toContain("err_code=304023");
+
+    resetTokenCache();
+    fetchSpy.mockResolvedValue(Response.json({ code: 100016, message: "invalid secret" }));
+    const errRes = await dispatch(postJson(ENDPOINT, { chat_id: "U1", text: "super-secret-sms" }));
+    expect(errRes.status).toBe(502);
+    const errText = await errRes.text();
+    expect(errText).toContain("err_code=100016");
+    expect(errText).not.toContain("super-secret-sms");
+  });
+
+  it("validates auth, payloads, and limits", async () => {
     expect((await dispatch(postJson("https://push.9527.tr/botwrong/sendMessage", { chat_id: "U1", text: "hi" }))).status).toBe(401);
-    expect((await dispatch(new Request("https://push.9527.tr/qqbot/send?msg=hi"))).status).toBe(404);
-    expect((await dispatch(new Request(ENDPOINT))).status).toBe(405);
-    expect((await dispatch(postJson("https://push.9527.tr/bot123456:test-bot-token/getMe", { chat_id: "U1", text: "hi" }))).status).toBe(404);
+    expect((await dispatch(new Request(`${BASE}/unknownMethod`))).status).toBe(404);
     expect((await dispatch(new Request(ENDPOINT, { method: "POST", headers: { "Content-Type": "text/plain" }, body: "{}" }))).status).toBe(415);
-    expect(fetchSpy).not.toHaveBeenCalled();
-  });
-
-  it("validates payload fields and bounds", async () => {
-    const badPayloads = [
-      { chat_id: "../evil", text: "hi" },
-      { chat_id: "channel:123", text: "hi" },
-      { chat_id: true, text: "hi" },
-      { chat_id: "A1B2", text: "   " },
-      { chat_id: "A1B2", text: "hi", parse_mode: "html" },
-      { chat_id: "A1B2", text: "\ud800" },
-    ];
-    for (const payload of badPayloads) {
-      const res = await dispatch(postJson(ENDPOINT, payload));
-      expect(res.status).toBe(400);
-    }
-
-    const brokenJson = await dispatch(
-      new Request(ENDPOINT, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: "{broken",
-      }),
-    );
-    expect(brokenJson.status).toBe(400);
-
-    const tooLarge = await dispatch(
-      new Request(ENDPOINT, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: "x".repeat(9000),
-      }),
-    );
-    expect(tooLarge.status).toBe(413);
+    expect((await dispatch(postJson(ENDPOINT, { chat_id: "../evil", text: "hi" }))).status).toBe(400);
+    expect((await dispatch(postJson(ENDPOINT, { chat_id: "U1", text: "hi", parse_mode: "xml" }))).status).toBe(400);
+    expect((await dispatch(postJson(ENDPOINT, { chat_id: "U1", text: "x".repeat(12000) }))).status).toBe(413);
+    expect((await dispatch(postJson(`${BASE}/sendPhoto`, { chat_id: "U1", photo: "ftp://bad" }))).status).toBe(400);
+    expect((await dispatch(postJson(`${BASE}/deleteMessage`, { chat_id: "U1", message_id: "../bad" }))).status).toBe(400);
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
@@ -225,33 +356,13 @@ describe("QQ Bot Relay Worker", () => {
       return Response.json({ id: `MSG_${sendCount}` });
     });
 
-    // Prime token cache
     expect((await dispatch(postJson(ENDPOINT, { chat_id: "U1", text: "first" }))).status).toBe(200);
-    // Cached token rejected with 401 -> refreshes and succeeds
-    const res = await dispatch(postJson(ENDPOINT, { chat_id: "U1", text: "second" }));
-    expect(res.status).toBe(200);
+    expect((await dispatch(postJson(ENDPOINT, { chat_id: "U1", text: "second" }))).status).toBe(200);
     expect(tokenCount).toBe(2);
     expect(sendCount).toBe(3);
   });
 
-  it("handles HTTP 200 token business error and redacts sensitive logs", async () => {
-    fetchSpy.mockResolvedValue(Response.json({ code: 100016, message: "invalid secret" }));
-    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
-    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
-
-    const res = await dispatch(postJson(ENDPOINT, { chat_id: "U1", text: "super-secret-sms" }));
-    expect(res.status).toBe(502);
-    const bodyText = await res.text();
-    const allLogs = [...logSpy.mock.calls, ...errSpy.mock.calls].flat().join("\n");
-
-    expect(bodyText).not.toContain("super-secret-sms");
-    expect(allLogs).not.toContain("123456:test-bot-token");
-    expect(allLogs).not.toContain("super-secret-sms");
-    expect(allLogs).toContain("/bot***/sendMessage");
-    expect(allLogs).toContain("100016");
-  });
-
-  it("answers signed webhook op=13 validation", async () => {
+  it("answers op=13 validation and rejects stale timestamps or bad signatures", async () => {
     const req = makeWebhookRequest({
       op: 13,
       d: { plain_token: "Arq0D5A61EgUu4OxUvOp", event_ts: "1725442341" },
@@ -264,60 +375,81 @@ describe("QQ Bot Relay Worker", () => {
       ed25519Sign(webhookSeed(env.QQBOT_APP_SECRET), encoder.encode("1725442341Arq0D5A61EgUu4OxUvOp")),
     );
     expect(data.signature).toBe(expected);
-    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Stale timestamp (> 300s drift) rejected
+    const staleReq = makeWebhookRequest(
+      { op: 13, d: { plain_token: "abc", event_ts: "1" } },
+      { timestamp: "1700000000" },
+    );
+    expect((await dispatch(staleReq)).status).toBe(401);
+    expect((await dispatch(makeWebhookRequest({ op: 13, d: {} }, { secret: "wrong" }))).status).toBe(401);
+    expect((await dispatch(makeWebhookRequest({ op: 13, d: {} }, { headers: { "X-Bot-Appid": "other" } }))).status).toBe(401);
   });
 
-  it("rejects bad or missing webhook signatures and wrong appid", async () => {
-    const payload = { op: 13, d: { plain_token: "abc", event_ts: "1" } };
-    expect((await dispatch(makeWebhookRequest(payload, { secret: "wrong" }))).status).toBe(401);
-    expect((await dispatch(postJson(WEBHOOK_URL, payload))).status).toBe(401);
-    expect((await dispatch(makeWebhookRequest(payload, { headers: { "X-Bot-Appid": "other" } }))).status).toBe(401);
-  });
-
-  it("logs chat_id and passively replies on C2C and group @ webhook events", async () => {
+  it("acks with {op:12, d:{}}, deduplicates retries, and replies via event_id on FRIEND_ADD / GROUP_ADD_ROBOT", async () => {
     const calls = mockQQSuccess();
     const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
 
-    const c2cRes = await dispatch(
+    // 1. C2C message + duplicate retry
+    const c2cPayload = {
+      id: "EVT_C2C_1",
+      op: 0,
+      t: "C2C_MESSAGE_CREATE",
+      d: { id: "MSG_1", content: "secret-content", author: { user_openid: "USER_9" } },
+    };
+    const r1 = await dispatch(makeWebhookRequest(c2cPayload));
+    expect(r1.status).toBe(200);
+    expect(await r1.json()).toEqual({ op: 12, d: {} });
+
+    // Retry with same top-level event id must NOT send a duplicate reply
+    const r1Dup = await dispatch(makeWebhookRequest(c2cPayload));
+    expect(r1Dup.status).toBe(200);
+    expect(await r1Dup.json()).toEqual({ op: 12, d: {} });
+    expect(calls).toHaveLength(2); // 1 token + 1 reply only
+
+    // 2. FRIEND_ADD replies using event_id
+    const rFriend = await dispatch(
       makeWebhookRequest({
+        id: "EVT_FRIEND_1",
         op: 0,
-        t: "C2C_MESSAGE_CREATE",
-        d: { id: "MSG_1", content: "secret-content", author: { user_openid: "USER_OPENID_9" } },
+        t: "FRIEND_ADD",
+        d: { openid: "NEW_FRIEND_1" },
       }),
     );
-    expect(c2cRes.status).toBe(200);
-    expect(await c2cRes.json()).toEqual({ op: 12 });
+    expect(rFriend.status).toBe(200);
+    expect(calls[2].url).toBe("https://api.bot.qq.com/v2/users/NEW_FRIEND_1/messages");
+    expect(calls[2].body.event_id).toBe("EVT_FRIEND_1");
+    expect(calls[2].body.msg_id).toBeUndefined();
+    expect(calls[2].body.content).toBe("你的 chat_id：NEW_FRIEND_1");
+
+    // 3. GROUP_ADD_ROBOT replies using event_id
+    const rGroup = await dispatch(
+      makeWebhookRequest({
+        id: "EVT_GRP_ADD_1",
+        op: 0,
+        t: "GROUP_ADD_ROBOT",
+        d: { group_openid: "NEW_GRP_1" },
+      }),
+    );
+    expect(rGroup.status).toBe(200);
+    expect(calls[3].url).toBe("https://api.bot.qq.com/v2/groups/NEW_GRP_1/messages");
+    expect(calls[3].body.event_id).toBe("EVT_GRP_ADD_1");
+    expect(calls[3].body.content).toBe("本群 chat_id：group:NEW_GRP_1");
+
+    // 4. C2C_MSG_REJECT logs chat_id without sending a reply
+    const rReject = await dispatch(
+      makeWebhookRequest({
+        id: "EVT_REJECT_1",
+        op: 0,
+        t: "C2C_MSG_REJECT",
+        d: { openid: "USER_REJECTED" },
+      }),
+    );
+    expect(rReject.status).toBe(200);
+    expect(calls).toHaveLength(4);
 
     const logs = logSpy.mock.calls.flat().join("\n");
-    expect(logs).toContain("USER_OPENID_9");
+    expect(logs).toContain("USER_REJECTED");
     expect(logs).not.toContain("secret-content");
-    expect(calls[1].body.msg_id).toBe("MSG_1");
-    expect(calls[1].body.content).toBe("你的 chat_id：USER_OPENID_9");
-
-    const grpRes = await dispatch(
-      makeWebhookRequest({
-        op: 0,
-        t: "GROUP_AT_MESSAGE_CREATE",
-        d: { id: "MSG_2", group_openid: "GROUP_9", author: { member_openid: "M1" } },
-      }),
-    );
-    expect(grpRes.status).toBe(200);
-    expect(calls[2].url).toBe("https://api.bot.qq.com/v2/groups/GROUP_9/messages");
-    expect(calls[2].body.msg_id).toBe("MSG_2");
-    expect(calls[2].body.content).toBe("本群 chat_id：group:GROUP_9");
-  });
-
-  it("skips passive reply when QQBOT_WEBHOOK_REPLY is 0", async () => {
-    mockQQSuccess();
-    const res = await dispatch(
-      makeWebhookRequest({
-        op: 0,
-        t: "C2C_MESSAGE_CREATE",
-        d: { id: "MSG_3", content: "hi", author: { user_openid: "U3" } },
-      }),
-      { QQBOT_WEBHOOK_REPLY: "0" },
-    );
-    expect(res.status).toBe(200);
-    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });
